@@ -1252,14 +1252,10 @@ def convert_dk_csv_to_players(csv_text):
         team = find_column(row, ["TeamAbbrev", "Team", "team", "TeamAbbr"])
         game_info = find_column(row, ["Game Info", "GameInfo", "Game", "Matchup"])
         opponent = find_column(row, ["Opponent", "Opp", "OPP"])
-        projection = find_column(row, [
-            "Projection", "Projected Points", "ProjectedPoints", "FPTS",
+        # Only official DraftKings averages are inputs to the salary baseline.
+        average = safe_float(find_column(row, [
             "AvgPointsPerGame", "Avg Points Per Game", "AveragePointsPerGame"
-        ])
-        ownership = find_column(row, [
-            "Ownership", "Projected Ownership", "ProjectedOwnership", "Own",
-            "Own%", "Ownership %", "Projected Own", "ProjectedOwn"
-        ])
+        ]), 0.0)
 
         position = normalize_position(position)
         team = normalize_team(team)
@@ -1268,17 +1264,19 @@ def convert_dk_csv_to_players(csv_text):
         if not name or position not in ["P", "C", "1B", "2B", "3B", "SS", "OF"]:
             continue
 
-        raw_ownership = safe_float(ownership, 0.0)
-
         player = {
             "name": str(name).strip(),
             "position": position,
             "team": team,
             "opponent": opponent,
             "salary": safe_int(salary),
-            "projection": safe_float(projection, 0.0),
-            "ownership": raw_ownership,
-            "ownership_estimated": False,
+            "roster_position": str(roster_position or position).strip(),
+            "average_points": average,
+            "projection": max(0.0, average),
+            "projection_source": "dfs_edge_mlb_baseline",
+            "projection_model_version": "dfs_edge_mlb_dk_average_v1",
+            "ownership_source": "dfs_edge_mlb_estimate",
+            "ownership_estimated": True,
             "active": True,
             "inactive_reason": "",
             "game_info": str(game_info or "").strip(),
@@ -1289,14 +1287,49 @@ def convert_dk_csv_to_players(csv_text):
         if player_id:
             player["id"] = str(player_id).strip()
 
-        if player["ownership"] <= 0:
-            player["ownership"] = estimate_ownership_for_player(player)
-            player["ownership_estimated"] = True
-
         if player["salary"] > 0:
             players.append(player)
 
+    # For a missing DK average use the median points per dollar from peers
+    # on this slate. Never use a Captain's 1.5x salary as a FLEX price.
+    rates = {}
+    for player in players:
+        if player["projection"] > 0 and player["roster_position"].upper() != "CPT":
+            group = "P" if player["position"] == "P" else "bat"
+            rates.setdefault(group, []).append(player["projection"] / player["salary"])
+    from statistics import median
+    midpoints = {group: median(values) for group, values in rates.items()}
+    for player in players:
+        group = "P" if player["position"] == "P" else "bat"
+        if player["projection"] <= 0 and group in midpoints:
+            price = player["salary"] / (1.5 if player["roster_position"].upper() == "CPT" else 1)
+            player["projection"] = round(price * midpoints[group], 2)
+        player["ownership"] = estimate_ownership_for_player(player)
     return players
+
+
+def dk_slate_lock(players):
+    starts = []
+    for player in players:
+        match = re.search(r"\b(\d{1,2}/\d{1,2}/\d{4})\s+(\d{1,2}:\d{2})\s*(AM|PM)\s+E[DS]?T\b",
+                          str(player.get("game_info") or ""), re.I)
+        if not match:
+            return None
+        try:
+            start = datetime.strptime(" ".join(match.groups()), "%m/%d/%Y %I:%M %p")
+            starts.append(start.replace(tzinfo=ZoneInfo("America/New_York")).astimezone(timezone.utc))
+        except (ValueError, KeyError):
+            return None
+    return min(starts) if starts else None
+
+
+def save_native_slate_forecast(players, key, token):
+    lock_time = dk_slate_lock(players)
+    if not lock_time or lock_time <= datetime.now(timezone.utc) or not key or key == "current":
+        return False
+    save_projection_snapshot(players, key, token, source="dfs_edge_mlb_baseline",
+                             metadata={"lock_time": lock_time.isoformat(), "market_snapshot_status": "dk_pre_lock"})
+    return True
 
 
 def slate_date_from_game_info(players, fallback=""):
@@ -1644,9 +1677,13 @@ def refresh_existing_projection_snapshot(players, slate_key, odds_state, auth_to
         return {
             "updated": False,
             "status": "waiting_for_projection_snapshot",
-            "message": "Live odds are ready. Upload projections to create the pre-lock learning snapshot.",
+            "message": "No pre-lock forecast was saved. Verify the game times in the DraftKings salary file.",
         }
     lock_state = projection_snapshot_lock_state(odds_state)
+    if existing.get("source") == "dfs_edge_mlb_baseline" or any(p.get("projection_source") == "dfs_edge_mlb_baseline" for p in players):
+        lock_time = dk_slate_lock(players)
+        if not lock_time or lock_time <= datetime.now(timezone.utc):
+            return {"updated": False, "status": "locked" if lock_time else "lock_time_unavailable"}
     if not lock_state.get("pre_lock"):
         return {
             "updated": False,
@@ -7740,6 +7777,7 @@ def health():
     return {
         "status": "ok",
         "backend": "DFS Edge MLB",
+        "projection_uploads": False,
         "port": 8010,
     }
 
@@ -7864,6 +7902,7 @@ async def upload_dk_csv(
         slate_type=slate_type,
     )
     library_record = save_slate_library(cleaned_players, resolved_key, resolved_name, resolved_date, slate_type, admin_token)
+    snapshot_saved = save_native_slate_forecast(cleaned_players, resolved_key, admin_token)
 
     cleanup_stats = {
         "original_count": len(players),
@@ -7882,7 +7921,8 @@ async def upload_dk_csv(
         "active_player_count": cleanup_stats["active_count"],
         "inactive_player_count": cleanup_stats["inactive_count"],
         "cleanup_stats": cleanup_stats,
-        "ownership": "Estimated ownership applied when CSV ownership was missing.",
+        "projection_snapshot_saved": snapshot_saved,
+        "ownership": "DFS Edge estimates ownership from the slate.",
         "auto_cleanup": "Bench-risk hitters and non-probable pitchers are excluded. Use Refresh MLB feeds near lock for announced lineups.",
         "slate_key": resolved_key,
         "slate_type": library_record.get("slate_type", "custom"),
@@ -7892,7 +7932,7 @@ async def upload_dk_csv(
     }
 
 
-@app.post("/admin/upload-projections-csv")
+# Historical import helper for replay tests only. No public upload route.
 async def upload_projections_csv(
     admin_password: str = Form(""),
     admin_token: str = Form(""),
@@ -8839,7 +8879,7 @@ def model_backtest_status(authorization: str = Header("")):
             "next_step": (
                 "Validated Vegas weighting is active and will keep adapting after every exact-slate result upload."
                 if active_vegas_validation.get("passes")
-                else "Upload projections for the exact slate before lock; verified odds are now captured automatically."
+                else "Load DraftKings salaries with game times before lock to save the DFS Edge forecast."
             ),
         },
         "simulator": {
@@ -11765,7 +11805,7 @@ def build_fast_multi_lineups_for_pro(request, count, auth_token=""):
         counts = mlb_position_counts(pool)
         missing = ", ".join(f"{position} {counts[position]}/{minimum}" for position, minimum in required.items() if counts[position] < minimum)
         trim_report["starter_eligible_by_position"] = counts
-        return [], f"The selected slate is missing trusted starter evidence at: {missing}. Upload projections for this exact slate or refresh official MLB starters, then try again.", trim_report, 0
+        return [], f"The selected slate is missing trusted starter evidence at: {missing}. Refresh official MLB starters for this slate, then try again.", trim_report, 0
 
     groups = {pos: [] for pos in V4_REQUIRED_COUNTS}
     for p in pool:
