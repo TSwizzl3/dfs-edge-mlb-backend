@@ -1327,9 +1327,9 @@ def save_native_slate_forecast(players, key, token):
     lock_time = dk_slate_lock(players)
     if not lock_time or lock_time <= datetime.now(timezone.utc) or not key or key == "current":
         return False
-    save_projection_snapshot(players, key, token, source="dfs_edge_mlb_baseline",
+    saved = save_projection_snapshot(players, key, token, source="dfs_edge_mlb_baseline",
                              metadata={"lock_time": lock_time.isoformat(), "market_snapshot_status": "dk_pre_lock"})
-    return True
+    return bool(saved.get("persisted"))
 
 
 def slate_date_from_game_info(players, fallback=""):
@@ -1639,7 +1639,10 @@ def save_projection_snapshot(players, slate_key, auth_token="", source="admin_pr
         "mlb_projection_snapshots",
         method="POST",
         query="on_conflict=slate_key",
-        payload=record,
+        # Diagnostic fields stay in the local report. The remote table only
+        # accepts snapshot columns and rejects writes with extra metadata.
+        payload={key: record[key] for key in ("slate_key", "slate_date", "captured_at", "source",
+                 "model_versions", "calibration_model_version", "players", "player_count")},
         auth_token=auth_token,
         prefer="resolution=merge-duplicates,return=representation",
     )
@@ -1663,9 +1666,6 @@ def load_projection_snapshot(slate_key, auth_token=""):
             return saved
     except Exception:
         pass
-    legacy = read_json_file(PROJECTION_SNAPSHOT_PATH, [])
-    if isinstance(legacy, list) and len(legacy) >= 10:
-        return {"slate_key": resolved_key, "players": legacy, "source": "legacy_latest_snapshot"}
     return None
 
 
@@ -1737,6 +1737,7 @@ def save_backtest_record(payload, auth_token=""):
         "baseline_overall": payload.get("baseline_overall", {}),
         "calibrated_overall": payload.get("overall", {}),
         "by_position": {
+            "forecast_format": payload.get("forecast_format"),
             "calibrated": payload.get("by_position", {}),
             "baseline": payload.get("baseline_by_position", {}),
             "ownership": payload.get("ownership", {}),
@@ -1775,6 +1776,7 @@ def load_backtest_history(auth_token=""):
             "evaluated_at": row.get("evaluated_at"),
             "model_versions": row.get("model_versions", []),
             "observations": row.get("observations", []),
+            "forecast_format": by_position.get("forecast_format"),
             "baseline_overall": row.get("baseline_overall", {}),
             "overall": row.get("calibrated_overall", {}),
             "ownership": by_position.get("ownership", {}),
@@ -2876,7 +2878,63 @@ def apply_calibration_to_player(player, model=None):
     return calibrated
 
 
+_MLB_FORMAT_MODELS = {}
+
+
+def mlb_native_format(players):
+    if not players or not all(p.get("projection_source") == "dfs_edge_mlb_baseline" for p in players):
+        return None
+    return "showdown" if any(p.get("slate_format") == "showdown" or str(p.get("roster_position")).upper() == "CPT" for p in players) else "classic"
+
+
+def verified_mlb_forecast(snapshot, slate_key):
+    if not snapshot or snapshot.get("slate_key") != slate_key:
+        return None
+    players = snapshot.get("players") or []
+    lock = dk_slate_lock(players)
+    try:
+        captured = datetime.fromisoformat(str(snapshot.get("captured_at")).replace("Z", "+00:00"))
+        if not lock or not captured.tzinfo or not captured < lock <= datetime.now(timezone.utc):
+            return None
+    except (TypeError, ValueError):
+        return None
+    return mlb_native_format(players)
+
+
+def mlb_result_pool(players):
+    unique = {}
+    for p in players:
+        key = (normalized_player_name(p.get("name")), p.get("team"))
+        if key not in unique or str(unique[key].get("roster_position")).upper() == "CPT":
+            unique[key] = p
+    return list(unique.values())
+
+
+def mlb_ownership_scope(rows, single_game):
+    values = [safe_float(row.get("actual_ownership"), -1) for row in rows if row.get("actual_ownership") is not None]
+    slots = 6 if single_game else 10
+    if not values:
+        return "none"
+    complete = (len(values) >= slots and all(0 <= v <= 100 for v in values)
+                and abs(sum(values) - slots * 100) <= slots * 5)
+    return "full_contest_player_pool" if complete else "partial_entered_lineup"
+
+
+def native_mlb_model(mode, history=None):
+    cached = _MLB_FORMAT_MODELS.get(mode)
+    if history is None and cached and time.time() - cached[0] < CALIBRATION_CACHE_SECONDS:
+        return cached[1]
+    history = load_backtest_history() if history is None else history
+    eligible = [game for game in history if game.get("forecast_format") == mode]
+    model = train_calibration_model(eligible)
+    _MLB_FORMAT_MODELS[mode] = (time.time(), model)
+    return model
+
+
 def apply_rolling_calibration(players, model=None):
+    mode = mlb_native_format(players)
+    if mode:
+        model = native_mlb_model(mode)
     active_model = model if model is not None else load_active_calibration_model()
     return [apply_calibration_to_player(player, active_model) for player in players]
 
@@ -7881,13 +7939,15 @@ async def upload_dk_csv(
     csv_text = raw.decode("utf-8-sig", errors="replace")
     players = convert_dk_csv_to_players(csv_text)
 
-    if len(players) < 10:
+    if len(mlb_result_pool(players)) < (6 if slate_type == "showdown" else 10):
         return {
             "success": False,
             "error": "CSV imported, but not enough valid MLB players were found.",
             "player_count": len(players),
         }
 
+    for player in players:
+        player["slate_format"] = "showdown" if slate_type == "showdown" else "classic"
     cleaned_players, _ = apply_auto_slate_cleanup(players, respect_manual_overrides=False)
     cleaned_players = apply_slate_starter_likelihood(cleaned_players)
     save_active_slate(cleaned_players)
@@ -7902,7 +7962,7 @@ async def upload_dk_csv(
         slate_type=slate_type,
     )
     library_record = save_slate_library(cleaned_players, resolved_key, resolved_name, resolved_date, slate_type, admin_token)
-    snapshot_saved = save_native_slate_forecast(cleaned_players, resolved_key, admin_token)
+    snapshot_saved = save_native_slate_forecast(apply_rolling_calibration(cleaned_players), resolved_key, admin_token)
 
     cleanup_stats = {
         "original_count": len(players),
@@ -8109,7 +8169,6 @@ async def upload_actual_results_csv(
 
     csv_text = (await file.read()).decode("utf-8-sig", errors="replace")
     actual_rows = parse_actual_results_csv(csv_text)
-    ownership_scope = tag_actual_ownership_scope(actual_rows)
     contest_standings = parse_contest_standings_csv(csv_text)
     if not actual_rows:
         return {
@@ -8124,6 +8183,24 @@ async def upload_actual_results_csv(
         or metadata.get("slate_name")
         or datetime.now(timezone.utc).date().isoformat()
     )
+    snapshot = load_projection_snapshot(resolved_slate_key, admin_token)
+    players = snapshot.get("players", []) if isinstance(snapshot, dict) else []
+    forecast_format = verified_mlb_forecast(snapshot, resolved_slate_key)
+    if not forecast_format:
+        exact_slate = load_slate_record(resolved_slate_key) or {}
+        players = exact_slate.get("players") or []
+        single_game = exact_slate.get("slate_type") == "showdown"
+    else:
+        single_game = forecast_format == "showdown"
+    players = mlb_result_pool(players)
+    minimum = 6 if single_game else 10
+    names = {normalized_player_name(p.get("name")) for p in players}
+    matched_rows = [r for r in actual_rows if normalized_player_name(r.get("name")) in names]
+    if len(matched_rows) < minimum:
+        return {"success": False, "error": f"At least {minimum} MLB players must match the selected slate."}
+    ownership_scope = mlb_ownership_scope(matched_rows, single_game)
+    for row in actual_rows:
+        row["ownership_scope"] = ownership_scope
     validated_contest, contest_assignment_error = validate_result_contest_assignment(
         resolved_slate_key,
         contest_profile_id,
@@ -8142,10 +8219,12 @@ async def upload_actual_results_csv(
         contest_profile_id=contest_profile_id,
         auth_token=admin_token,
     )
-    snapshot = load_projection_snapshot(resolved_slate_key, admin_token)
-    players = snapshot.get("players", []) if isinstance(snapshot, dict) else []
-    if not isinstance(players, list) or len(players) < 10:
-        players = load_players(resolved_slate_key) or load_players()
+    if not forecast_format:
+        if not result_import_persisted:
+            return {"success": False, "error": "Unable to save MLB results for this slate."}
+        return {"success": True, "result_import_persisted": True, "backtest_persisted": False,
+                "slate_key": resolved_slate_key, "matched_players": len(matched_rows),
+                "message": "MLB results saved. No verified pre-lock DFS Edge forecast was available to grade."}
     result = projection_backtest(players, actual_rows)
     simulator_evidence = contest_standings.get("summary", {})
     generated_evidence = evaluate_lineup_learning_runs(
@@ -8177,10 +8256,10 @@ async def upload_actual_results_csv(
         "user_selected": saved_evidence,
         "real_entries": entry_evidence,
     }
-    if result["matched_players"] < 10:
+    if result["matched_players"] < minimum:
         return {
             "success": False,
-            "error": "Fewer than 10 result names matched the saved MLB projection snapshot.",
+            "error": f"Fewer than {minimum} result names matched the saved MLB projection snapshot.",
             **result,
         }
 
@@ -8188,6 +8267,7 @@ async def upload_actual_results_csv(
         "success": True,
         "sport": "MLB",
         "slate_key": resolved_slate_key,
+        "forecast_format": forecast_format,
         "slate_date": (snapshot or {}).get("slate_date") or metadata.get("slate_date") or None,
         "evaluated_at": datetime.now(timezone.utc).isoformat(),
         "simulator_evidence": simulator_evidence,
@@ -8197,8 +8277,10 @@ async def upload_actual_results_csv(
     }
     _, backtest_persisted = save_backtest_record(payload, admin_token)
     history = load_backtest_history(admin_token)
-    calibration_model = train_calibration_model(history)
-    calibration_persisted = save_calibration_model(calibration_model, admin_token)
+    calibration_model = native_mlb_model(forecast_format, history)
+    # Rebuild each format from its own stored slates. The legacy active flag
+    # is shared across the whole sport and must not switch between formats.
+    calibration_persisted = False  # The model is computed on demand from the persisted backtests.
     ownership_sample_size = safe_int(((result.get("ownership") or {}).get("overall") or {}).get("sample_size"), 0)
     ownership_status = ((calibration_model.get("validation") or {}).get("ownership") or {}).get("gate", "collecting")
     response_payload = {key: value for key, value in payload.items() if key != "observations"}
